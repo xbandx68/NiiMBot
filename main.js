@@ -40,6 +40,44 @@ const marginRightInput = document.querySelector("#marginRight");
 const marginTopInput = document.querySelector("#marginTop");
 const marginBottomInput = document.querySelector("#marginBottom");
 const applyMarginsButton = document.querySelector("button.apply-margins");
+const svgFileInput = document.querySelector("#svgFile");
+const clearSvgButton = document.querySelector("button.clear-svg");
+
+let loadedSvgImage = null;
+let loadedSvgSize = null;
+
+const parseSvgLength = (value) => {
+  if (!value) return null;
+  const n = Number.parseFloat(String(value).trim());
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+
+const getSvgDimensions = (svgElement) => {
+  if (!svgElement) return null;
+
+  let width = parseSvgLength(svgElement.getAttribute("width"));
+  let height = parseSvgLength(svgElement.getAttribute("height"));
+
+  if ((!width || !height) && svgElement.hasAttribute("viewBox")) {
+    const viewBox = svgElement
+      .getAttribute("viewBox")
+      ?.trim()
+      .split(/\s+|,/)
+      .map((n) => Number(n));
+
+    if (viewBox?.length === 4) {
+      const vbWidth = viewBox[2];
+      const vbHeight = viewBox[3];
+      if (!width && Number.isFinite(vbWidth) && vbWidth > 0) width = vbWidth;
+      if (!height && Number.isFinite(vbHeight) && vbHeight > 0) height = vbHeight;
+    }
+  }
+
+  return {
+    width: width || canvas.width,
+    height: height || canvas.height,
+  };
+};
 
 const LABEL_PADDING = {
   top: 8,
@@ -116,10 +154,6 @@ const mmToPx = (mm, dpi) => Math.max(1, Math.round((mm / 25.4) * dpi));
 
 const renderPresetTable = () => {
   const dpi = getActiveDpi();
-  const headWidth = client?.getModelMetadata?.()?.printheadPixels ?? null;
-
-  const margins = getCurrentMargins();
-  const maxPrintableWidth = Math.max(1, canvas.width - margins.left - margins.right);
 
   if (presetFormatSelect) {
     presetFormatSelect.innerHTML = "";
@@ -127,10 +161,6 @@ const renderPresetTable = () => {
     for (const format of COMMON_MM_FORMATS) {
       const widthPx = mmToPx(format.widthMm, dpi);
       const heightPx = mmToPx(format.heightMm, dpi);
-
-      if (headWidth && widthPx > headWidth) {
-        continue;
-      }
 
       const option = document.createElement("option");
       option.value = `${format.widthMm}x${format.heightMm}`;
@@ -145,13 +175,9 @@ const renderPresetTable = () => {
   for (const format of COMMON_MM_FORMATS) {
     const widthPx = mmToPx(format.widthMm, dpi);
     const heightPx = mmToPx(format.heightMm, dpi);
-    const isCompatibleWithHead = headWidth ? widthPx <= headWidth : true;
-    const isCompatibleWithMargins = widthPx <= maxPrintableWidth;
 
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td>${format.label}</td><td>${widthPx}×${heightPx} @ ${dpi}dpi ${
-      isCompatibleWithHead && isCompatibleWithMargins ? "✅" : "❌"
-    }</td>`;
+    tr.innerHTML = `<td>${format.label}</td><td>${widthPx}×${heightPx} @ ${dpi}dpi</td>`;
     presetTableBody.appendChild(tr);
   }
 };
@@ -247,6 +273,17 @@ const repaint = () => {
   ctx.strokeRect(margins.left + 0.5, margins.top + 0.5, contentWidth - 1, contentHeight - 1);
   ctx.setLineDash([]);
 
+  if (loadedSvgImage) {
+    const sourceWidth = loadedSvgSize?.width || loadedSvgImage.naturalWidth || loadedSvgImage.width || contentWidth;
+    const sourceHeight = loadedSvgSize?.height || loadedSvgImage.naturalHeight || loadedSvgImage.height || contentHeight;
+    const scale = Math.min(contentWidth / sourceWidth, contentHeight / sourceHeight);
+    const drawWidth = Math.max(1, Math.round(sourceWidth * scale));
+    const drawHeight = Math.max(1, Math.round(sourceHeight * scale));
+    const x = margins.left + Math.floor((contentWidth - drawWidth) / 2);
+    const y = margins.top + Math.floor((contentHeight - drawHeight) / 2);
+    ctx.drawImage(loadedSvgImage, x, y, drawWidth, drawHeight);
+  }
+
   // testo multilinea allineato a sinistra + word-wrap + auto-ridimensionamento
   let bestFontSize = MIN_FONT_SIZE;
   let wrappedLines = [""];
@@ -279,7 +316,9 @@ const repaint = () => {
 };
 
 if (labelTextInput) {
-  labelTextInput.addEventListener("input", repaint);
+  labelTextInput.addEventListener("input", () => {
+    repaint();
+  });
 }
 
 if (applySizeButton) {
@@ -310,16 +349,75 @@ if (applyPresetButton) {
     const widthPx = mmToPx(wMm, dpi);
     const heightPx = mmToPx(hMm, dpi);
 
-    const headWidth = client?.getModelMetadata?.()?.printheadPixels ?? null;
-    if (headWidth && widthPx > headWidth) {
-      logger(`Preset scartato: ${wMm}x${hMm}mm (${widthPx}px) supera testina ${headWidth}px`);
-      return;
-    }
-
     updateCanvasSize(widthPx, heightPx);
     repaint();
     renderPresetTable();
     logger(`Preset applicato ${wMm}x${hMm}mm -> ${widthPx}x${heightPx}px @ ${dpi}dpi`);
+  });
+}
+
+if (svgFileInput) {
+  svgFileInput.addEventListener("change", async (event) => {
+    const file = event.target?.files?.[0];
+    if (!file) return;
+
+    try {
+      const svgText = await file.text();
+      const parser = new DOMParser();
+      const svgDoc = parser.parseFromString(svgText, "image/svg+xml");
+      const svgElement = svgDoc.documentElement;
+
+      if (!svgElement || svgElement.nodeName.toLowerCase() !== "svg") {
+        throw new Error("Il file selezionato non è un SVG valido");
+      }
+
+      const svgDims = getSvgDimensions(svgElement);
+      loadedSvgSize = svgDims;
+
+      if (!svgElement.getAttribute("width")) {
+        svgElement.setAttribute("width", String(svgDims.width));
+      }
+      if (!svgElement.getAttribute("height")) {
+        svgElement.setAttribute("height", String(svgDims.height));
+      }
+
+      const serialized = new XMLSerializer().serializeToString(svgElement);
+      const blob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+
+      const img = new Image();
+      await new Promise((resolve, reject) => {
+        img.onload = () => {
+          URL.revokeObjectURL(blobUrl);
+          resolve();
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(blobUrl);
+          reject(new Error("File SVG non valido o non supportato"));
+        };
+        img.src = blobUrl;
+      });
+
+      loadedSvgImage = img;
+      repaint();
+      logger(`SVG caricato: ${file.name} (${svgDims.width}x${svgDims.height})`);
+    } catch (e) {
+      loadedSvgImage = null;
+      loadedSvgSize = null;
+      alert(e);
+    }
+  });
+}
+
+if (clearSvgButton) {
+  clearSvgButton.addEventListener("click", () => {
+    loadedSvgImage = null;
+    loadedSvgSize = null;
+    if (svgFileInput) {
+      svgFileInput.value = "";
+    }
+    repaint();
+    logger("Rendering SVG disattivato: ripristinato il testo");
   });
 }
 
